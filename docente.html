@@ -1,0 +1,417 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Libreta docente</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:wght@400;700&family=Familjen+Grotesk:wght@600;700&display=swap">
+<link rel="stylesheet" href="estilos.css">
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+<header class="top">
+  <div class="wrap">
+    <div><p class="kick">Libreta de asistencia</p><h1 id="cname">Ingreso docente</h1></div>
+    <div class="acts dentro hidden"><label class="csel">Curso <select id="curso"></select></label><button class="ghost" id="salir">Salir</button></div>
+  </div>
+  <nav class="tabs wrap dentro hidden" role="tablist">
+    <button role="tab" data-t="tomar">Tomar asistencia</button>
+    <button role="tab" data-t="stats">Estadísticas</button>
+    <button role="tab" data-t="alumnos">Alumnos y cursos</button>
+  </nav>
+</header>
+<main class="wrap" id="main"></main>
+<p class="status wrap" id="status"></p>
+<script src="config.js"></script>
+<script src="api.js"></script>
+<script src="qr.js"></script>
+<script>
+{
+const $ = s => document.querySelector(s);
+const esc = v => String(v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const CODES = ['P', 'A', 'T', 'J'], LBL = { P: 'Presente', A: 'Ausente', T: 'Tarde', J: 'Justificada' };
+const fmt = f => f.slice(8, 10) + '/' + f.slice(5, 7);
+const pctTxt = p => p == null ? '—' : Math.round(p) + '%';
+const hhmm = ms => new Date(Number(ms)).toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'America/Argentina/Buenos_Aires' });
+const PALABRAS = ['LAMBDA', 'PILA', 'COLA', 'NODO', 'ARBOL', 'BUCLE', 'GRAFO', 'CLASE', 'OBJETO', 'METODO', 'VECTOR', 'MATRIZ', 'RECURSION', 'PUNTERO', 'HERENCIA', 'INTERFAZ', 'BOOLEANO', 'COMPILAR'];
+const palabra = () => PALABRAS[Math.floor(Math.random() * PALABRAS.length)];
+const linkAlumnos = new URL('index.html', location.href).href;
+const linkQR = (c, cod) => linkAlumnos + '?c=' + encodeURIComponent(c.id) + '&t=' + encodeURIComponent(cod.token);
+const svgQR = (c, cod) => { try { return window.QR.svg(linkQR(c, cod)); } catch (e) { return '<p class="warn">No se pudo dibujar el QR.</p>'; } };
+
+let S = null, draft = null, dirty = false, busy = false, desfase = 0;
+let ui = { tab: 'tomar', curso: null, fecha: null, dia: null, orden: 'mas', minT: 10, minC: 30 }, proy = false;
+try { Object.assign(ui, JSON.parse(localStorage.getItem('asis-doc-ui')) || {}); } catch (e) {}
+if (!ui.codigo) ui.codigo = palabra();
+let clave = '';
+try { clave = sessionStorage.getItem('asis-clave') || ''; } catch (e) {}
+const saveUI = () => { try { localStorage.setItem('asis-doc-ui', JSON.stringify(ui)); } catch (e) {} };
+const ahora = () => Date.now() + desfase;
+const cur = () => S.cursos.find(c => c.id === ui.curso) || S.cursos[0];
+const clase = (c, f) => c.clases.find(k => k.fecha === f);
+function setStatus(t, err) { const s = $('#status'); s.textContent = t || ''; s.classList.toggle('warn', !!err); }
+
+async function llamar(acc, d) { return API.llamar(acc, Object.assign({}, d, { clave })); }
+async function cargar() {
+  try {
+    const r = await llamar('datos');
+    S = r; desfase = r.ahora - Date.now();
+    if (!ui.fecha || ui.dia !== S.hoy) { ui.fecha = S.hoy; ui.dia = S.hoy; saveUI(); }
+    if (!dirty) draft = null;
+    render();
+  } catch (e) {
+    if (/clave/i.test(e.message)) { salir(); setStatus(e.message, 1); }
+    else setStatus('No se pudo cargar: ' + e.message, 1);
+  }
+}
+async function hacer(acc, d, msg, alTerminar) {
+  if (busy) return;
+  busy = true; setStatus('Guardando…');
+  try {
+    const r = await llamar(acc, d);
+    if (alTerminar) alTerminar(r);
+    await cargar();
+    setStatus(msg);
+  } catch (e) { setStatus(e.message, 1); }
+  finally { busy = false; }
+}
+function salir() {
+  clave = ''; S = null;
+  try { sessionStorage.removeItem('asis-clave'); } catch (e) {}
+  render();
+}
+
+function getDraft(c) {
+  if (!draft) {
+    const k = clase(c, ui.fecha), manual = !k && !c.codigos[ui.fecha];
+    draft = {};
+    c.alumnos.forEach(a => draft[a.id] = k ? (k.reg[a.id] || '') : (manual ? 'P' : ''));
+    dirty = false;
+  }
+  return draft;
+}
+function calc(c) {
+  return c.alumnos.map(a => {
+    const n = { P: 0, A: 0, T: 0, J: 0 };
+    c.clases.forEach(k => { const v = k.reg[a.id]; if (v) n[v]++; });
+    const tot = n.P + n.A + n.T + n.J, ok = n.P + n.T + (c.just ? n.J : 0);
+    return { a, n, tot, falt: tot - ok, pct: tot ? ok / tot * 100 : null };
+  });
+}
+const vacio = t => `<div class="empty"><p style="margin:0 0 12px">${t}</p><button class="pri" data-go="alumnos">Cargar alumnos</button></div>`;
+const vLink = () => `<div class="link"><code>${esc(linkAlumnos)}</code><button class="ghost" id="copLink">Copiar link para alumnos</button></div>`;
+
+function vProy(c) {
+  const cod = c.codigos[S.hoy], k = clase(c, S.hoy);
+  if (!cod || !(cod.hasta > ahora()) || !cod.token) { proy = false; return ''; }
+  const n = k ? Object.values(k.info).filter(i => i.origen === 'alumno').length : 0;
+  return `<div class="proy" role="dialog" aria-label="QR para proyectar"><div class="pq">${svgQR(c, cod)}</div>
+  <div class="pi"><p class="pk">Escaneá con la cámara para dar presente</p><h1>${esc(c.nombre)}</h1>
+  <p>¿No podés escanear? Entrá a <b>${esc(linkAlumnos.replace(/^https?:\/\//, ''))}</b> y escribí el código</p><span class="code">${esc(cod.codigo)}</span>
+  <p class="pn"><b>${n}</b> de ${c.alumnos.length} registrados · cierra a las ${hhmm(cod.hasta)}</p>
+  <button class="ghost" id="cerrarProy">Volver al panel</button></div></div>`;
+}
+
+/* ---------- Importar alumnos desde Excel, Google Sheets o CSV ---------- */
+const norm = t => String(t).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9 ]/g, ' ').split(/\s+/).filter(Boolean).sort().join(' ');
+const esNumero = t => /^[\d.\-\s]+$/.test(String(t).trim());
+async function leerXlsx(buf) {
+  const dv = new DataView(buf), u8 = new Uint8Array(buf), td = new TextDecoder();
+  let e = u8.length - 22;
+  while (e >= 0 && dv.getUint32(e, true) !== 0x06054b50) e--;
+  if (e < 0) throw new Error('El archivo no parece un Excel (.xlsx) válido.');
+  const files = {};
+  let p = dv.getUint32(e + 16, true);
+  for (let i = 0, n = dv.getUint16(e + 10, true); i < n; i++) {
+    const nl = dv.getUint16(p + 28, true), xl = dv.getUint16(p + 30, true), cl = dv.getUint16(p + 32, true);
+    files[td.decode(u8.subarray(p + 46, p + 46 + nl))] = { met: dv.getUint16(p + 10, true), csz: dv.getUint32(p + 20, true), off: dv.getUint32(p + 42, true) };
+    p += 46 + nl + xl + cl;
+  }
+  const leer = async nombre => {
+    const f = files[nombre]; if (!f) return null;
+    const ini = f.off + 30 + dv.getUint16(f.off + 26, true) + dv.getUint16(f.off + 28, true);
+    const datos = u8.subarray(ini, ini + f.csz);
+    if (f.met === 0) return td.decode(datos);
+    return new Response(new Blob([datos]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).text();
+  };
+  const xml = t => new DOMParser().parseFromString(t, 'application/xml');
+  const tx = el => [...el.getElementsByTagName('t')].map(t => t.textContent).join('');
+  const sst = [], ss = await leer('xl/sharedStrings.xml');
+  if (ss) for (const si of xml(ss).getElementsByTagName('si')) sst.push(tx(si));
+  const hoja = Object.keys(files).filter(k => /^xl\/worksheets\/sheet\d+\.xml$/.test(k)).sort((a, b) => parseInt(a.match(/\d+/)) - parseInt(b.match(/\d+/)))[0];
+  if (!hoja) throw new Error('No encontré ninguna hoja en el archivo.');
+  const filas = [];
+  for (const row of xml(await leer(hoja)).getElementsByTagName('row')) {
+    const f = [];
+    for (const c of row.getElementsByTagName('c')) {
+      const ref = (c.getAttribute('r') || '').replace(/\d+/g, '');
+      const col = ref ? [...ref].reduce((a, ch) => a * 26 + ch.charCodeAt(0) - 64, 0) - 1 : f.length;
+      const v = c.getElementsByTagName('v')[0], t = c.getAttribute('t');
+      f[col] = t === 's' ? sst[+v.textContent] || '' : t === 'inlineStr' ? tx(c) : v ? v.textContent : '';
+    }
+    filas.push([...f].map(x => x == null ? '' : String(x).trim()));
+  }
+  return filas;
+}
+function leerCsv(t) {
+  const ls = t.replace(/^\ufeff/, '').replace(/\r/g, '').split('\n').filter(l => l.trim());
+  if (!ls.length) return [];
+  const l0 = ls[0], d = l0.includes('\t') ? '\t' : (l0.split(';').length >= l0.split(',').length ? ';' : ',');
+  return ls.map(l => { const o = []; let c = '', q = false;
+    for (let i = 0; i < l.length; i++) { const ch = l[i];
+      if (q) { if (ch === '"') { if (l[i + 1] === '"') { c += '"'; i++; } else q = false; } else c += ch; }
+      else if (ch === '"') q = true; else if (ch === d) { o.push(c); c = ''; } else c += ch; }
+    o.push(c); return o.map(x => x.trim()); });
+}
+function nombresDeTabla(filas) {
+  filas = filas.filter(f => f.some(x => x));
+  if (!filas.length) return [];
+  const cab = filas[0].map(x => norm(x));
+  const busca = re => cab.findIndex(x => re.test(x));
+  const iComp = busca(/apellido.*nombre|nombre.*apellido|alumno|estudiante|completo/), iApe = busca(/^apellidos?$/), iNom = busca(/^nombres?$/);
+  if (iComp >= 0) return filas.slice(1).map(f => f[iComp] || '');
+  if (iApe >= 0 && iNom >= 0) return filas.slice(1).map(f => [f[iApe], f[iNom]].filter(Boolean).join(', '));
+  if (iApe >= 0 || iNom >= 0) return filas.slice(1).map(f => f[iApe >= 0 ? iApe : iNom] || '');
+  return filas.map(f => f.filter(x => x && !esNumero(x)).join(' ')); // sin títulos: todo el texto de la fila
+}
+function limpiarNombres(lista, c) {
+  const ya = new Set(c.alumnos.map(a => norm(a.nombre))), vistos = new Set(), out = [];
+  let rep = 0;
+  lista.map(n => String(n).replace(/^\s*\d+[.)-]?\s+/, '').replace(/\s+/g, ' ').trim()).filter(n => n && !esNumero(n)).forEach(n => {
+    const k = norm(n); if (ya.has(k) || vistos.has(k)) { rep++; return; } vistos.add(k); out.push(n);
+  });
+  return { nombres: out, repetidos: rep };
+}
+
+function vLogin() {
+  return `<form class="login" id="login"><h2>Ingresá con tu clave</h2>
+  <label class="f">Clave docente<input type="password" id="clave" autocomplete="current-password" required></label>
+  <button class="pri">Entrar</button>
+  <p class="note">Es la clave que escribiste en CLAVE_DOCENTE dentro del Apps Script.</p></form>`;
+}
+
+function vReg(c) {
+  if (ui.fecha !== S.hoy) return `<div class="reg"><p class="note" style="margin:0">El registro de los alumnos con código se abre solo para la clase de hoy (${fmt(S.hoy)}). Para otras fechas, cargá la asistencia a mano.</p></div>`;
+  const cod = c.codigos[S.hoy], k = clase(c, S.hoy);
+  const n = k ? Object.values(k.info).filter(i => i.origen === 'alumno').length : 0;
+  if (cod && cod.hasta > ahora()) {
+    return `<div class="reg on qr"><div class="qrbox">${cod.token ? svgQR(c, cod) : ''}<small>El QR cambia cada minuto</small></div>
+    <div><small>Código del día (para quien no pueda escanear)</small><span class="code">${esc(cod.codigo)}</span>
+    <p>Abierto hasta las <b>${hhmm(cod.hasta)}</b>.${cod.tarde > cod.desde ? ` Desde las ${hhmm(cod.tarde)} se registran como tarde.` : ''}</p>
+    <p><b>${n}</b> de ${c.alumnos.length} alumnos ya se registraron. La lista se actualiza sola.</p>
+    <div class="line"><button class="pri" id="proyectar">Proyectar QR</button><button class="ghost" id="refrescar">Actualizar ahora</button><button class="ghost danger" id="cerrarReg">Cerrar registro</button></div></div></div>`;
+
+  }
+  return `<div class="reg"><h3>Registro de los alumnos</h3>
+  <p class="note" style="margin-top:0">Abrí el registro y proyectá el QR: cada alumno lo escanea con el celular y marca su presente. El QR cambia cada minuto, así que una foto reenviada no sirve. El código del día queda de respaldo para quien no pueda escanear.</p>
+  <div class="line" style="align-items:flex-end"><label class="f">Código del día<input id="codigo" value="${esc(ui.codigo)}" autocomplete="off"></label>
+  <label class="f">Presente hasta (min)<input type="number" id="minT" min="0" max="240" value="${esc(ui.minT)}"></label>
+  <label class="f">Cierra a los (min)<input type="number" id="minC" min="1" max="240" value="${esc(ui.minC)}"></label>
+  <button class="pri" id="abrirReg">Abrir registro</button></div>
+  ${vLink()}
+  ${cod ? `<p class="note">El registro de hoy se cerró a las ${hhmm(cod.hasta)}${n ? ` con ${n} alumnos registrados` : ''}.</p>` : ''}</div>`;
+}
+
+function vTomar(c) {
+  if (!c.alumnos.length) return vacio('Este curso todavía no tiene alumnos.');
+  const d = getDraft(c), k = clase(c, ui.fecha), cnt = { P: 0, A: 0, T: 0, J: 0, '': 0 };
+  c.alumnos.forEach(a => cnt[d[a.id] || '']++);
+  const info = k ? k.info : {};
+  const porDisp = {};
+  Object.entries(info).forEach(([id, i]) => { if (i.origen === 'alumno' && i.disp) (porDisp[i.disp] = porDisp[i.disp] || []).push(id); });
+  const nombre = id => (c.alumnos.find(a => a.id === id) || {}).nombre || '¿?';
+  const dup = Object.values(porDisp).filter(v => v.length > 1).map(v => v.map(nombre).map(esc).join(' y '));
+  return `<div class="rollhead"><label class="f">Fecha de la clase<input type="date" id="fecha" value="${esc(ui.fecha)}"></label>
+  <div class="counts">${CODES.map(x => `<span class="chip ${x}"><b>${cnt[x]}</b> ${{ P: 'presentes', A: 'ausentes', T: 'tarde', J: 'justificadas' }[x]}</span>`).join('')}${cnt[''] ? `<span class="chip"><b>${cnt['']}</b> sin marcar</span>` : ''}</div>
+  <button class="ghost" id="todosP">Todos presentes</button></div>
+  ${vReg(c)}
+  ${dup.length ? `<p class="warn">Atención: un mismo celular registró a ${dup.join('; ')}.</p>` : ''}
+  <p class="hint">${k ? 'Clase registrada: corregí lo que haga falta y guardá.' : 'Clase nueva.'} Al guardar, quienes queden sin marcar se guardan como ausentes.</p>
+  <ol class="list">${c.alumnos.map((a, i) => `<li><span class="n">${i + 1}</span><span class="nm">${esc(a.nombre)}${info[a.id] && info[a.id].origen === 'alumno' ? ` <span class="hr">se registró ${esc(info[a.id].hora)}</span>` : ''}</span><span class="seg" role="group" aria-label="${esc(a.nombre)}">${CODES.map(x => `<button class="${x}${d[a.id] === x ? ' on' : ''}" data-a="${esc(a.id)}" data-k="${x}" aria-pressed="${d[a.id] === x}" title="${LBL[x]}">${x}</button>`).join('')}</span></li>`).join('')}</ol>
+  <div class="bar"><span>${dirty ? 'Cambios sin guardar' : ''}</span>${k ? '<button class="ghost danger" id="borrarClase">Borrar esta clase</button>' : ''}<button class="pri" id="guardar">${k ? 'Guardar cambios' : 'Guardar clase'}</button></div>`;
+}
+
+function vStats(c) {
+  if (!c.alumnos.length) return vacio('Sin alumnos no hay estadísticas todavía.');
+  const ks = c.clases;
+  if (!ks.length) return `<div class="empty"><p style="margin:0 0 12px">Todavía no hay clases registradas en este curso.</p><button class="pri" data-go="tomar">Tomar asistencia</button></div>`;
+  const R = calc(c), riesgo = R.filter(r => r.pct != null && r.pct < c.umbral);
+  const ids = new Set(c.alumnos.map(a => a.id));
+  const porClase = ks.map(k => {
+    const v = Object.entries(k.reg).filter(([id]) => ids.has(id)).map(e => e[1]);
+    const ok = v.filter(x => x === 'P' || x === 'T' || (c.just && x === 'J')).length;
+    return { k, ok, tot: v.length, p: v.length ? ok / v.length * 100 : 0 };
+  });
+  const prom = porClase.reduce((s, x) => s + x.p, 0) / porClase.length;
+  const peor = R.filter(r => r.tot).sort((a, b) => b.falt - a.falt)[0];
+  const ord = { mas: (a, b) => (a.pct ?? 101) - (b.pct ?? 101) || b.falt - a.falt, menos: (a, b) => (b.pct ?? -1) - (a.pct ?? -1) || a.falt - b.falt, az: (a, b) => a.a.nombre.localeCompare(b.a.nombre, 'es') }[ui.orden] || (() => 0);
+  R.sort(ord);
+  return `<div class="kpis"><div class="kpi"><small>Clases registradas</small><b>${ks.length}</b><span class="s">${fmt(ks[0].fecha)} al ${fmt(ks[ks.length - 1].fecha)}</span></div>
+  <div class="kpi"><small>Asistencia promedio</small><b>${pctTxt(prom)}</b><span class="s">por clase</span></div>
+  <div class="kpi"><small>Bajo el ${c.umbral}% de asistencia</small><b class="${riesgo.length ? 'r' : ''}">${riesgo.length} de ${c.alumnos.length}</b><span class="s">${riesgo.length ? 'en riesgo de quedar libres' : 'todos cumplen'}</span></div>
+  <div class="kpi"><small>Más inasistencias</small><b style="font-size:22px">${peor && peor.falt ? esc(peor.a.nombre) : '—'}</b><span class="s">${peor && peor.falt ? peor.falt + ' faltas en ' + peor.tot + ' clases' : ''}</span></div></div>
+  <div class="rowh"><h2>Ranking de asistencia</h2><label class="f">Ordenar<select id="orden"><option value="mas">Los que más faltaron primero</option><option value="menos">Los que menos faltaron primero</option><option value="az">Alfabético</option></select></label></div>
+  <table class="stack"><thead><tr><th>Alumno</th><th class="num">Presente</th><th class="num">Tarde</th><th class="num">Justif.</th><th class="num">Ausente</th><th class="num">Asistencia</th><th>Estado</th></tr></thead><tbody>
+  ${R.map(r => { const bad = r.pct != null && r.pct < c.umbral; return `<tr><td><b>${esc(r.a.nombre)}</b></td><td class="num">${r.n.P}</td><td class="num">${r.n.T}</td><td class="num">${r.n.J}</td><td class="num">${r.n.A}</td><td class="num"><div style="display:flex;gap:8px;align-items:center;justify-content:flex-end"><div class="meter${bad ? ' r' : ''}" style="width:90px"><i style="width:${r.pct || 0}%"></i></div>${pctTxt(r.pct)}</div></td><td><span class="tag ${r.pct == null ? '' : bad ? 'r' : 'ok'}">${r.pct == null ? 'Sin datos' : bad ? 'En riesgo' : 'Regular'}</span></td></tr>`; }).join('')}</tbody></table>
+  <h2>Libreta: alumno por clase</h2>
+  <div class="legend">${CODES.map(k => `<span><i style="background:var(--${k})"></i>${LBL[k]}</span>`).join('')}<span><i style="background:var(--panel)"></i>Sin registro</span></div>
+  <div class="scroll"><table class="grid"><thead><tr><th></th>${ks.map(k => `<th class="d">${fmt(k.fecha)}</th>`).join('')}<th></th></tr></thead><tbody>
+  ${R.map(r => `<tr><td class="nm2" title="${esc(r.a.nombre)}">${esc(r.a.nombre)}</td>${ks.map(k => { const v = k.reg[r.a.id] || ''; return `<td class="c ${v || 'x'}" title="${fmt(k.fecha)}: ${v ? LBL[v] : 'sin registro'}">${v}</td>`; }).join('')}<td class="pc">${pctTxt(r.pct)}</td></tr>`).join('')}</tbody></table></div>
+  <h2>Asistencia por clase</h2>
+  ${porClase.map(x => `<div class="cls"><span>${fmt(x.k.fecha)}</span><div class="meter${x.p < c.umbral ? ' r' : ''}"><i style="width:${x.p}%"></i></div><span class="num">${x.ok}/${x.tot}</span></div>`).join('')}
+  <h2>Criterios</h2><div class="sets"><label class="f">Asistencia mínima para regularizar (%)<input type="number" id="umbral" min="0" max="100" value="${c.umbral}"></label>
+  <label class="chk"><input type="checkbox" id="just" ${c.just ? 'checked' : ''}> Las inasistencias justificadas cuentan como asistencia</label>
+  <button class="ghost" id="copiar">Copiar planilla (CSV)</button></div>
+  <p class="note">Las llegadas tarde cuentan como presentes. La planilla copiada se pega directo en Excel o Google Sheets; además, todos los datos están en tu Google Sheet.</p><textarea id="csvbox" hidden readonly></textarea>`;
+}
+
+function vAlumnos(c) {
+  return `<div class="two"><div><h2>Alumnos de ${esc(c.nombre)} (${c.alumnos.length})</h2>
+  ${c.alumnos.length ? `<ol class="ed">${c.alumnos.map((a, i) => `<li><span class="n">${i + 1}</span><input aria-label="Nombre" value="${esc(a.nombre)}" data-ren="${esc(a.id)}"><button class="ghost danger" data-del="${esc(a.id)}">Quitar</button></li>`).join('')}</ol>` : '<p class="note">Todavía no hay alumnos en este curso.</p>'}
+  <h2>Link para los alumnos</h2>${vLink()}</div>
+  <div><h2>Agregar alumnos</h2>
+  <p class="note" style="margin-top:0">Subí la planilla del curso (Excel .xlsx o CSV) o copiá las columnas desde Google Sheets o Excel y pegalas acá. Revisá la lista y apretá Agregar.</p>
+  <div class="line"><label class="ghost file">Subir Excel o CSV<input type="file" id="archivoAl" accept=".xlsx,.csv,.tsv,.txt" hidden></label></div>
+  <textarea id="nuevos" placeholder="Un alumno por línea. Ejemplo:&#10;Paz, Agustina&#10;Ledesma, Benjamín"></textarea><p><button class="pri" id="agregar">Agregar a ${esc(c.nombre)}</button></p>
+  <h2>Cursos</h2><label class="f">Nombre de este curso</label><div class="line"><input id="renC" value="${esc(c.nombre)}"><button class="ghost" id="renCurso">Renombrar</button></div>
+  <label class="f">Nuevo curso</label><div class="line"><input id="nuevoC" placeholder="Ej.: Algoritmos y Programación 2026"><button class="ghost" id="crearCurso">Crear</button></div>
+  <button class="ghost danger" id="borrarCurso">Borrar este curso y su asistencia</button></div></div>`;
+}
+
+function vSinCursos() {
+  return `<div class="empty" style="max-width:520px"><h2 style="margin-top:0">Creá tu primer curso</h2>
+  <div class="line"><input id="nuevoC" placeholder="Ej.: Programación III 2026"><button class="pri" id="crearCurso">Crear</button></div></div>`;
+}
+
+function render() {
+  const dentro = !!S;
+  document.querySelectorAll('.dentro').forEach(e => e.classList.toggle('hidden', !dentro || !S.cursos.length));
+  if (!dentro) { $('#cname').textContent = 'Ingreso docente'; $('#main').innerHTML = clave ? '<p class="spin">Cargando…</p>' : vLogin(); return; }
+  if (!S.cursos.length) { $('#cname').textContent = 'Libreta de asistencia'; $('#main').innerHTML = vSinCursos(); return; }
+  const c = cur(); ui.curso = c.id;
+  $('#cname').textContent = c.nombre;
+  $('#curso').innerHTML = S.cursos.map(x => `<option value="${esc(x.id)}"${x.id === c.id ? ' selected' : ''}>${esc(x.nombre)}</option>`).join('');
+  document.querySelectorAll('.tabs button').forEach(b => b.setAttribute('aria-selected', b.dataset.t === ui.tab));
+  $('#main').innerHTML = (ui.tab === 'stats' ? vStats(c) : ui.tab === 'alumnos' ? vAlumnos(c) : vTomar(c)) + (proy ? vProy(c) : '');
+  const o = $('#orden'); if (o) o.value = ui.orden;
+}
+
+function confirmar(b, fn) {
+  if (b.dataset.sure) { fn(); return; }
+  b.dataset.sure = 1; const t = b.textContent; b.textContent = '¿Seguro? Tocá otra vez';
+  setTimeout(() => { if (b.isConnected) { delete b.dataset.sure; b.textContent = t; } }, 3500);
+}
+function copiar(texto, box, ok) {
+  const mostrar = () => { if (box) { box.hidden = false; box.value = texto; box.select(); } setStatus('Seleccioná el texto y copialo.'); };
+  try { navigator.clipboard.writeText(texto).then(() => setStatus(ok), mostrar); } catch (e) { mostrar(); }
+}
+function csv(c) {
+  const ks = c.clases, q = s => '"' + String(s).replace(/"/g, '""') + '"';
+  return [['Alumno', ...ks.map(k => fmt(k.fecha)), 'Presente', 'Tarde', 'Justificada', 'Ausente', '% asistencia'].map(q).join(';'),
+    ...calc(c).map(r => [r.a.nombre, ...ks.map(k => k.reg[r.a.id] || ''), r.n.P, r.n.T, r.n.J, r.n.A, r.pct == null ? '' : Math.round(r.pct)].map(q).join(';'))].join('\n');
+}
+
+document.addEventListener('submit', async e => {
+  if (e.target.id !== 'login') return;
+  e.preventDefault();
+  clave = $('#clave').value;
+  $('#main').innerHTML = '<p class="spin">Verificando…</p>';
+  try {
+    await llamar('login');
+    try { sessionStorage.setItem('asis-clave', clave); } catch (er) {}
+    setStatus('');
+    await cargar();
+  } catch (er) { clave = ''; render(); setStatus(er.message, 1); }
+});
+
+document.addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b || !S && b.id !== 'salir') return;
+  if (b.id === 'salir') { salir(); return; }
+  const c = S.cursos.length ? cur() : null;
+  if (b.dataset.t) { ui.tab = b.dataset.t; saveUI(); render(); return; }
+  if (b.dataset.go) { ui.tab = b.dataset.go; saveUI(); render(); return; }
+  if (b.dataset.k) { draft[b.dataset.a] = b.dataset.k; dirty = true; render(); return; }
+  if (b.dataset.del) { confirmar(b, () => hacer('alumnoQuitar', { id: b.dataset.del }, 'Alumno quitado.')); return; }
+  switch (b.id) {
+    case 'todosP': c.alumnos.forEach(a => draft[a.id] = 'P'); dirty = true; render(); break;
+    case 'guardar': {
+      const reg = {}; c.alumnos.forEach(a => reg[a.id] = draft[a.id] || 'A');
+      const f = ui.fecha;
+      hacer('guardarClase', { cursoId: c.id, fecha: f, reg }, 'Clase del ' + fmt(f) + ' guardada.', () => { dirty = false; draft = null; });
+      break;
+    }
+    case 'borrarClase': confirmar(b, () => hacer('borrarClase', { cursoId: c.id, fecha: ui.fecha }, 'Clase borrada.', () => { dirty = false; draft = null; })); break;
+    case 'abrirReg': {
+      ui.codigo = ($('#codigo').value || '').trim().toUpperCase();
+      ui.minT = +$('#minT').value || 0; ui.minC = +$('#minC').value || 30; saveUI();
+      if (!ui.codigo) { setStatus('Escribí un código del día.', 1); return; }
+      hacer('abrirCodigo', { cursoId: c.id, codigo: ui.codigo, minTarde: ui.minT, minCierre: ui.minC }, 'Registro abierto: escribí el código en el pizarrón.', () => { dirty = false; draft = null; });
+      break;
+    }
+    case 'cerrarReg': proy = false; hacer('cerrarCodigo', { cursoId: c.id }, 'Registro cerrado. Revisá la lista y guardá la clase.', () => { ui.codigo = palabra(); saveUI(); }); break;
+    case 'proyectar': proy = true; render(); try { document.documentElement.requestFullscreen().catch(() => {}); } catch (er) {} break;
+    case 'cerrarProy': proy = false; render(); try { if (document.fullscreenElement) document.exitFullscreen(); } catch (er) {} break;
+    case 'refrescar': if (!dirty) draft = null; cargar(); break;
+    case 'copLink': copiar(linkAlumnos, null, 'Link copiado: compartilo con tus alumnos.'); break;
+    case 'agregar': {
+      const txt = $('#nuevos').value;
+      const filas = txt.includes('\t') ? leerCsv(txt) : txt.split('\n').map(l => [l]);
+      const { nombres: ns, repetidos } = limpiarNombres(nombresDeTabla(filas), c);
+      const extra = repetidos ? ` (${repetidos} ya estaban en la lista o repetidos)` : '';
+      if (ns.length) hacer('alumnosAgregar', { cursoId: c.id, nombres: ns }, ns.length + (ns.length === 1 ? ' alumno agregado' : ' alumnos agregados') + extra + '.');
+      else setStatus('No hay alumnos nuevos para agregar' + extra + '.', 1);
+      break;
+    }
+    case 'renCurso': { const n = $('#renC').value.trim(); if (n) hacer('cursoEditar', { id: c.id, nombre: n }, 'Curso renombrado.'); break; }
+    case 'crearCurso': {
+      const n = $('#nuevoC').value.trim(); if (!n) return;
+      hacer('cursoCrear', { nombre: n }, 'Curso creado: ahora cargá los alumnos.', r => { ui.curso = r.id; ui.tab = 'alumnos'; draft = null; saveUI(); });
+      break;
+    }
+    case 'borrarCurso': confirmar(b, () => hacer('cursoBorrar', { id: c.id }, 'Curso borrado.', () => { ui.curso = null; draft = null; })); break;
+    case 'copiar': copiar(csv(c), $('#csvbox'), 'Planilla copiada: pegala en Excel o Google Sheets.'); break;
+  }
+});
+
+document.addEventListener('change', e => {
+  const t = e.target; if (!S || !S.cursos.length) return;
+  const c = cur();
+  if (t.id === 'curso') { if (dirty) setStatus('Se descartaron cambios sin guardar.'); ui.curso = t.value; draft = null; dirty = false; saveUI(); render(); }
+  else if (t.id === 'fecha' && t.value) { if (dirty) setStatus('Se descartaron los cambios sin guardar del ' + fmt(ui.fecha) + '.'); ui.fecha = t.value; draft = null; dirty = false; saveUI(); render(); }
+  else if (t.id === 'orden') { ui.orden = t.value; saveUI(); render(); }
+  else if (t.id === 'umbral') hacer('cursoEditar', { id: c.id, umbral: Math.min(100, Math.max(0, +t.value || 0)) }, 'Asistencia mínima actualizada.');
+  else if (t.id === 'just') hacer('cursoEditar', { id: c.id, just: t.checked }, 'Criterio actualizado.');
+  else if (t.id === 'archivoAl' && t.files[0]) {
+    const f = t.files[0];
+    (async () => {
+      try {
+        const filas = /\.xlsx$/i.test(f.name) ? await leerXlsx(await f.arrayBuffer()) : leerCsv(await f.text());
+        const { nombres, repetidos } = limpiarNombres(nombresDeTabla(filas), c);
+        $('#nuevos').value = nombres.join('\n');
+        setStatus(nombres.length ? `Leí ${nombres.length} alumnos de "${f.name}"${repetidos ? ` (salteé ${repetidos} repetidos o ya cargados)` : ''}. Revisá la lista y apretá Agregar.` : 'No encontré nombres nuevos en el archivo.', !nombres.length);
+      } catch (er) { setStatus(er.message || 'No pude leer el archivo.', 1); }
+      t.value = '';
+    })();
+  }
+  else if (t.dataset.ren) { const a = c.alumnos.find(x => x.id === t.dataset.ren), n = t.value.trim(); if (a && n && n !== a.nombre) hacer('alumnoRenombrar', { id: a.id, nombre: n }, 'Nombre actualizado.'); }
+});
+
+// Mientras el registro está abierto, la lista y el QR se actualizan solos
+// (cada 15 segundos, y enseguida cuando el QR cambia). Los cambios sin guardar se conservan.
+let ultimo = 0;
+setInterval(() => {
+  if (!S || !S.cursos.length || busy || (ui.tab !== 'tomar' && !proy) || document.visibilityState !== 'visible') return;
+  const cod = cur().codigos[S.hoy];
+  if (!(ui.fecha === S.hoy || proy) || !cod || !(cod.hasta > ahora() - 60000)) return;
+  const t = Date.now();
+  if (t - ultimo > 15000 || (cod.cambia && ahora() > cod.cambia + 1000 && t - ultimo > 3000)) { ultimo = t; cargar(); }
+}, 1000);
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && proy) { proy = false; render(); } });
+window.addEventListener('beforeunload', e => { if (dirty) { e.preventDefault(); e.returnValue = ''; } });
+
+render();
+if (clave) cargar();
+}
+</script>
+</body>
+</html>

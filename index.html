@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Registrá tu asistencia</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:wght@400;700&family=Familjen+Grotesk:wght@600;700&display=swap">
+<link rel="stylesheet" href="estilos.css">
+</head>
+<body class="alumno">
+<header class="top"><div class="wrap"><div><p class="kick">Asistencia</p><h1>Registrá tu asistencia</h1></div></div></header>
+<main>
+  <form class="card" id="form" novalidate>
+    <p class="spin" id="cargando">Cargando cursos…</p>
+    <div id="campos" class="hidden" style="display:grid;gap:16px">
+      <span class="qrok hidden" id="qrok">QR escaneado: elegí tu nombre y listo</span>
+      <label class="f" id="campoCurso">Curso<select id="cursoA" required></select></label>
+      <span class="estado" id="estadoReg"></span>
+      <label class="f">Tu nombre<select id="alumnoA" required></select></label>
+      <label class="f" id="campoCodigo">Código del día (está en el pizarrón)<input id="codigoA" autocomplete="off" autocapitalize="characters" spellcheck="false" required></label>
+      <button class="pri" id="enviar">Estoy presente</button>
+    </div>
+    <div id="resultado" aria-live="polite"></div>
+  </form>
+  <p class="pie">Si tu nombre no aparece o está mal escrito, avisale a tu docente. · <a href="docente.html">Ingreso docente</a></p>
+</main>
+<script src="config.js"></script>
+<script src="api.js"></script>
+<script>
+{
+  const $ = s => document.querySelector(s);
+  const esc = v => String(v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  let cursos = [];
+  const params = new URLSearchParams(location.search);
+  let token = params.get('t'), cursoQR = params.get('c');
+  if (token) history.replaceState(null, '', location.pathname); // que el link no quede guardado con el token
+  function modoQR(on) {
+    $('#qrok').classList.toggle('hidden', !on);
+    $('#campoCurso').classList.toggle('hidden', on);
+    $('#campoCodigo').classList.toggle('hidden', on);
+  }
+  let st = {};
+  try { st = JSON.parse(localStorage.getItem('asis-alumno')) || {}; } catch (e) {}
+  if (!st.disp) st.disp = Math.random().toString(36).slice(2, 12);
+  const guardar = () => { try { localStorage.setItem('asis-alumno', JSON.stringify(st)); } catch (e) {} };
+  guardar();
+
+  function resultado(html) { $('#resultado').innerHTML = html; }
+  function error(msg) { resultado(`<p class="err">${esc(msg)}</p>`); }
+
+  function pintarAlumnos() {
+    const c = cursos.find(x => x.id === $('#cursoA').value);
+    const al = c ? c.alumnos : [];
+    $('#alumnoA').innerHTML = '<option value="">Elegí tu nombre</option>' +
+      al.map(a => `<option value="${esc(a.id)}"${a.id === st.alumno ? ' selected' : ''}>${esc(a.nombre)}</option>`).join('');
+    const e = $('#estadoReg');
+    e.textContent = c ? (c.abierto ? 'Registro abierto' : 'Registro cerrado por ahora') : '';
+    e.className = 'estado ' + (c && c.abierto ? 'si' : 'no');
+  }
+
+  async function iniciar() {
+    try {
+      const r = await API.llamar('publico');
+      cursos = r.cursos;
+      if (!cursos.length) { $('#cargando').textContent = 'Todavía no hay cursos cargados.'; return; }
+      if (token && !cursos.some(c => c.id === cursoQR)) token = null;
+      const elegido = token ? cursoQR : cursos.some(c => c.id === st.curso) ? st.curso : (cursos.find(c => c.abierto) || cursos[0]).id;
+      $('#cursoA').innerHTML = cursos.map(c => `<option value="${esc(c.id)}"${c.id === elegido ? ' selected' : ''}>${esc(c.nombre)}</option>`).join('');
+      pintarAlumnos();
+      modoQR(!!token);
+      $('#cargando').classList.add('hidden');
+      $('#campos').classList.remove('hidden');
+    } catch (e) {
+      $('#cargando').classList.add('hidden');
+      error(e.message);
+    }
+  }
+
+  $('#cursoA').addEventListener('change', () => { resultado(''); pintarAlumnos(); });
+  $('#form').addEventListener('submit', async ev => {
+    ev.preventDefault();
+    const cursoId = $('#cursoA').value, alumnoId = $('#alumnoA').value, codigo = $('#codigoA').value.trim();
+    if (!alumnoId) return error('Elegí tu nombre de la lista.');
+    if (!token && !codigo) return error('Escribí el código del día.');
+    const b = $('#enviar');
+    b.disabled = true; b.textContent = 'Registrando…';
+    try {
+      const r = await API.llamar('marcar', token ? { cursoId, alumnoId, token, dispositivo: st.disp } : { cursoId, alumnoId, codigo, dispositivo: st.disp });
+      st.curso = cursoId; st.alumno = alumnoId; guardar();
+      const tarde = r.estado === 'T';
+      $('#campos').classList.add('hidden');
+      resultado(`<div class="ok">
+        <svg viewBox="0 0 72 72" aria-hidden="true"><circle cx="36" cy="36" r="34" fill="none" stroke="currentColor" stroke-width="4" style="color:var(--${tarde ? 'T' : 'P'})"/><path d="M22 37l10 10 19-21" fill="none" stroke="currentColor" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" style="color:var(--${tarde ? 'T' : 'P'})"/></svg>
+        <span class="big ${tarde ? 'T' : ''}">${tarde ? 'Llegada tarde' : 'Presente'}</span>
+        <span>${esc(r.nombre)} · ${esc(r.hora)}</span>
+        ${r.repetido ? '<span class="note">Ya te habías registrado hoy.</span>' : ''}
+      </div>`);
+    } catch (e) {
+      if (token && /QR/.test(e.message)) { token = null; modoQR(false); } // QR vencido: puede usar el código
+      error(e.message);
+    } finally {
+      b.disabled = false; b.textContent = 'Estoy presente';
+    }
+  });
+  iniciar();
+}
+</script>
+</body>
+</html>
